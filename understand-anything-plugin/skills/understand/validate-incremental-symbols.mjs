@@ -311,11 +311,36 @@ export function loadSymbolContext(projectRoot, intermediateDir) {
   return { plan, baseline };
 }
 
+// Project-configured declaration macros (e.g. GDB_OUT, STATIC_FUNC) that decorate
+// signatures in project-specific dialects. tree-sitter grammars do not run the C
+// preprocessor, so such tokens produce ERROR nodes and the strict parse of the whole
+// file fails. Stripping them from the in-memory content handed to analyzeFileStrict
+// lets the validator see standard-shaped declarations; nothing on disk is touched.
+// Only the validation parse passes through here — fingerprints and graph data never do.
+const IDENTIFIER_PATTERN = /^[A-Za-z_]\w*$/;
+
+function loadParseMacroStripper(uaDir) {
+  const configPath = join(uaDir, 'config.json');
+  if (!existsSync(configPath)) return null;
+  const names = readJson(configPath).stripMacrosForParse;
+  if (!Array.isArray(names) || names.length === 0) return null;
+  for (const name of names) {
+    if (typeof name !== 'string' || !IDENTIFIER_PATTERN.test(name)) {
+      throw new Error(`stripMacrosForParse entries must be identifiers, got: ${JSON.stringify(name)}`);
+    }
+  }
+  const pattern = new RegExp(`\\b(?:${names.join('|')})\\b`, 'g');
+  return { macros: names, strip: content => content.replace(pattern, ' ') };
+}
+
 export async function validateIncrementalSymbols(projectRoot, { graph, intermediateDir } = {}) {
   const core = await getCore();
-  intermediateDir ??= join(core.resolveUaDir(projectRoot), 'intermediate');
+  const uaDir = core.resolveUaDir(projectRoot);
+  intermediateDir ??= join(uaDir, 'intermediate');
+  const stripper = loadParseMacroStripper(uaDir);
   const reportPath = join(intermediateDir, 'incremental-symbol-report.json');
   const report = { version: 1, ok: false, files: [], unresolvedFiles: [], errors: [] };
+  if (stripper) report.parseMacroStrip = stripper.macros;
   const graphFromDisk = graph === undefined;
   try {
     const { plan, baseline } = loadSymbolContext(projectRoot, intermediateDir);
@@ -334,7 +359,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       }
       // :./ keeps git-show relative to projectRoot, including monorepo subdirectories.
       const headContent = git(projectRoot, ['show', `${plan.headCommit}:./${path}`]);
-      const evidence = { head: parser.analyzeFileStrict(path, headContent) };
+      const evidence = { head: parser.analyzeFileStrict(path, stripper ? stripper.strip(headContent) : headContent) };
       evidenceByPath.set(path, evidence);
       return evidence.head;
     };
@@ -343,7 +368,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       const evidence = evidenceByPath.get(path);
       if (!evidence.base) {
         const oldContent = git(projectRoot, ['show', `${plan.baseCommit}:./${path}`]);
-        evidence.base = parser.analyzeFileStrict(path, oldContent);
+        evidence.base = parser.analyzeFileStrict(path, stripper ? stripper.strip(oldContent) : oldContent);
       }
       return evidence;
     };
