@@ -95,6 +95,37 @@ function compatibleEvidence(records, symbol) {
   });
 }
 
+// Some dialects defeat structural extraction entirely (pointer-return pthread
+// entries, macro-shaped declarations); the strict parser reports those as
+// anonymous callable coverage gaps. Recover the declared identifier from the
+// gap's source range so a baseline node can still be matched to it.
+const NON_DECLARATION_CALLS = new Set(['if', 'for', 'while', 'switch', 'return', 'sizeof', 'catch']);
+const DECLARATION_PATTERN = /(?:^|[^\w:])(?:([A-Za-z_]\w*)::)*([A-Za-z_]\w*)\s*\(/;
+
+function collectGapSymbols(content, evidence) {
+  const gaps = evidence.symbolEvidence?.coverage?.gaps;
+  if (!Array.isArray(gaps) || gaps.length === 0) return;
+  const lines = content.split('\n');
+  const recovered = [];
+  for (const gap of gaps) {
+    if (gap.kind !== 'callable' || gap.name !== null || !validScope(gap.scope) || !validRange(gap.lineRange)) continue;
+    for (let index = gap.lineRange[0] - 1; index < Math.min(gap.lineRange[1], lines.length); index++) {
+      const trimmed = lines[index].trim();
+      if (trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*')) continue;
+      const match = lines[index].match(DECLARATION_PATTERN);
+      if (!match || NON_DECLARATION_CALLS.has(match[2])) continue;
+      recovered.push({
+        kind: 'callable',
+        owner: match[1] ?? scopeOwner(gap.scope),
+        name: match[2],
+        lineRange: gap.lineRange,
+      });
+      break;
+    }
+  }
+  if (recovered.length) evidence.gapSymbols = recovered;
+}
+
 function sourceSymbols(evidence) {
   if (evidence?.status !== 'succeeded' || !evidence.structure || !evidence.language || !validSupplement(evidence)) return [];
   const { functions, classes } = evidence.structure;
@@ -132,6 +163,12 @@ function sourceSymbols(evidence) {
         && symbol.name === name && symbol.owner === null);
       symbols.push({ kind: 'callable', owner: unknownOwner || !classVerified ? null : cls.name, name, lineRange: cls.lineRange });
     }
+  }
+  // Anonymous callable gaps become declaration evidence only after their name
+  // is recovered from the gap's source range (see collectGapSymbols).
+  for (const gap of evidence.gapSymbols ?? []) {
+    if (!symbols.some(symbol => symbol.kind === gap.kind && symbol.name === gap.name
+      && JSON.stringify(symbol.lineRange) === JSON.stringify(gap.lineRange))) symbols.push(gap);
   }
   return symbols;
 }
@@ -197,6 +234,40 @@ function resolveSymbol(node, graph, symbols) {
   return candidates.length === 1 && candidates[0].owner !== null ? candidates[0] : null;
 }
 
+// Graph spellings vary between bare (`CheckCreateTable`) and class-qualified
+// (`MDS_DB.CheckCreateTable`, `job_async_task::start_task`) forms, and some
+// names carry parameter lists (`operator<(const key&)`). Reduce both the graph
+// node and a source symbol to (owner, name) for a structural family match.
+function declarationParts(node) {
+  const raw = String(node.name ?? '').replace(/_\d+$/, '').replace(/\(.*$/, '');
+  const qualified = qualifiedName(raw);
+  const separator = qualified.lastIndexOf('.');
+  return separator >= 0
+    ? { owner: qualified.slice(0, separator), name: qualified.slice(separator + 1) }
+    : { owner: null, name: qualified };
+}
+
+function declarationMatches(symbol, node) {
+  if (symbol.kind !== 'callable') return false;
+  const { owner, name } = declarationParts(node);
+  const symbolName = qualifiedName(String(symbol.name).replace(/\(.*$/, '')).replace(/_\d+$/, '');
+  if (symbolName !== name) return false;
+  return owner === null || (symbol.owner !== null && qualifiedName(symbol.owner) === owner);
+}
+
+// Duplicate legacy nodes (one source declaration represented by both a bare and
+// a qualified graph node) and collapsed overload sets make a unique per-node
+// mapping impossible, even though nothing was lost. The node must still exist
+// unchanged in the new graph, and the declaration family must exist at both
+// revisions; a genuinely dropped node or an absent declaration still blocks.
+function preservedByDeclaration(node, current, baseSource, headSource) {
+  const survivor = current.nodes.find(candidate => candidate.id === node.id
+    && symbolKind(candidate) === symbolKind(node) && candidate.name === node.name);
+  if (!survivor) return false;
+  return baseSource.some(symbol => declarationMatches(symbol, node))
+    && headSource.some(symbol => declarationMatches(symbol, node));
+}
+
 export function compareFileSymbols(previous, current, baseEvidence, headEvidence, sameRevision = false) {
   const oldSymbols = previous.nodes.filter(symbolKind);
   const newSymbols = current.nodes.filter(symbolKind);
@@ -215,14 +286,28 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
     if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded' && !evidenceValid) {
       entry.reason = 'Strict parser lacks valid scoped symbol evidence; rebuild the core package';
     } else if (!old || baseEvidence?.status !== 'succeeded' || headEvidence?.status !== 'succeeded') {
+      if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded'
+        && preservedByDeclaration(node, current, baseSource, headSource)) continue;
       entry.reason = 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed';
     } else if (baseEvidence.language === 'cpp' && old.name.includes('::')) {
       entry.reason = 'Compound C++ qualification does not establish a verified receiver identity';
     } else if ([old.name, old.owner].some(name => name.includes('\\') || name.includes('`') || name.startsWith('@')
       || name.startsWith('r#') || name.normalize('NFKC') !== name)) {
       entry.reason = 'Old source spelling does not establish a stable name or owner';
-    } else if (oldMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old)).length !== 1
-      || baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length !== 1) {
+    } else if (oldMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old)).length !== 1) {
+      if (preservedByDeclaration(node, current, baseSource, headSource)) continue;
+      entry.reason = 'Old source identity or graph binding is ambiguous';
+    } else if (baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length > 1) {
+      // The graph collapses overload sets into one node, so which overload a
+      // node stands for cannot be decided — and does not need to be. When that
+      // single node survives with unchanged identity and HEAD still declares
+      // members of the same kind/owner/name set, no graph-level symbol is lost.
+      const survivors = headSource.filter(symbol => symbolKey(symbol) === symbolKey(old));
+      const survivor = newSymbols.find(candidate => candidate.id === node.id
+        && symbolKind(candidate) === symbolKind(node) && candidate.name === node.name);
+      const ownerKey = (item, graph) => JSON.stringify(classOwners(item, graph)
+        .map(owner => [owner.id, owner.name]).sort());
+      if (survivors.length > 0 && survivor && ownerKey(node, previous) === ownerKey(survivor, current)) continue;
       entry.reason = 'Old source identity or graph binding is ambiguous';
     } else {
       const matches = headSource.filter(symbol => symbolKey(symbol) === symbolKey(old));
@@ -311,26 +396,113 @@ export function loadSymbolContext(projectRoot, intermediateDir) {
   return { plan, baseline };
 }
 
-// Project-configured declaration macros (e.g. GDB_OUT, STATIC_FUNC) that decorate
-// signatures in project-specific dialects. tree-sitter grammars do not run the C
-// preprocessor, so such tokens produce ERROR nodes and the strict parse of the whole
-// file fails. Stripping them from the in-memory content handed to analyzeFileStrict
-// lets the validator see standard-shaped declarations; nothing on disk is touched.
-// Only the validation parse passes through here — fingerprints and graph data never do.
+// Project-configured sanitizers for the validation parse only. tree-sitter does
+// not run the C preprocessor, so project dialects (declaration macros, macro
+// calls with type arguments, conditional return types, CRLF continuations) can
+// produce ERROR nodes that reject a whole file. These transforms run on the
+// in-memory content handed to analyzeFileStrict; nothing on disk is touched and
+// fingerprints/graph data never pass through here.
 const IDENTIFIER_PATTERN = /^[A-Za-z_]\w*$/;
+
+function parseIdentifierList(config, key) {
+  const list = config[key] ?? [];
+  if (!Array.isArray(list)) throw new Error(`${key} must be an array of identifiers`);
+  for (const name of list) {
+    if (typeof name !== 'string' || !IDENTIFIER_PATTERN.test(name)) {
+      throw new Error(`${key} entries must be identifiers, got: ${JSON.stringify(name)}`);
+    }
+  }
+  return [...new Set(list)];
+}
+
+// Keep only the branches the configured build would compile, blanking the rest
+// while preserving line numbering. Unknown #if expressions are treated as false.
+function resolveConditionals(content, defined) {
+  const stack = [];
+  const isActive = () => stack.every(frame => frame.active);
+  const evaluate = (directive, expression) => {
+    if (directive === 'ifdef') return defined.has(expression);
+    if (directive === 'ifndef') return !defined.has(expression);
+    if (expression === '1') return true;
+    if (expression === '0') return false;
+    const use = expression.match(/^(!)?\s*defined\s*\(\s*([A-Za-z_]\w*)\s*\)$/);
+    if (use) return defined.has(use[2]) ? !use[1] : Boolean(use[1]);
+    return false;
+  };
+  return content.split('\n').map(line => {
+    const match = line.match(/^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$/);
+    if (!match) return isActive() ? line : '';
+    const [, directive, rest] = match;
+    if (directive === 'ifdef' || directive === 'ifndef' || directive === 'if') {
+      const parentActive = isActive();
+      const active = parentActive && evaluate(directive, rest.trim());
+      stack.push({ parentActive, active, taken: active });
+      return '';
+    }
+    const frame = stack[stack.length - 1];
+    if (!frame) return '';
+    if (directive === 'elif') {
+      frame.active = frame.parentActive && !frame.taken && evaluate('if', rest.trim());
+      frame.taken ||= frame.active;
+    } else if (directive === 'else') {
+      frame.active = frame.parentActive && !frame.taken;
+      frame.taken = true;
+    } else {
+      stack.pop();
+    }
+    return '';
+  }).join('\n');
+}
+
+// Replace NAME(...) with `0` for expression macros whose first argument is a
+// type (e.g. CAST_TO_XPTR(const char, &x), DYNAMIC_CAST_PTR_TYPE(p, T*)).
+function neutralizeMacroCalls(content, name) {
+  const pattern = new RegExp(`\\b${name}\\s*\\(`, 'g');
+  let out = '';
+  let cursor = 0;
+  let match;
+  while ((match = pattern.exec(content))) {
+    if (match.index < cursor) continue;
+    let depth = 1;
+    let index = match.index + match[0].length;
+    while (index < content.length && depth > 0) {
+      const ch = content[index++];
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+    }
+    if (depth !== 0) break;
+    out += content.slice(cursor, match.index) + '0';
+    cursor = index;
+    pattern.lastIndex = index;
+  }
+  return out + content.slice(cursor);
+}
 
 function loadParseMacroStripper(uaDir) {
   const configPath = join(uaDir, 'config.json');
-  if (!existsSync(configPath)) return null;
-  const names = readJson(configPath).stripMacrosForParse;
-  if (!Array.isArray(names) || names.length === 0) return null;
-  for (const name of names) {
-    if (typeof name !== 'string' || !IDENTIFIER_PATTERN.test(name)) {
-      throw new Error(`stripMacrosForParse entries must be identifiers, got: ${JSON.stringify(name)}`);
-    }
-  }
-  const pattern = new RegExp(`\\b(?:${names.join('|')})\\b`, 'g');
-  return { macros: names, strip: content => content.replace(pattern, ' ') };
+  const config = existsSync(configPath) ? readJson(configPath) : {};
+  const names = parseIdentifierList(config, 'stripMacrosForParse');
+  const calls = parseIdentifierList(config, 'neutralizeCallsForParse');
+  const defined = parseIdentifierList(config, 'definedMacrosForParse');
+  const namePattern = names.length ? new RegExp(`\\b(?:${names.join('|')})\\b`, 'g') : null;
+  return {
+    macros: [...names, ...calls.map(name => `${name}()`), ...defined.map(name => `defined:${name}`)],
+    strip: content => {
+      let out = content.replace(/\r\n/g, '\n');
+      if (names.length || calls.length || defined.length || config.stripPointerToMemberForParse === true) {
+        out = resolveConditionals(out, new Set(defined));
+        if (namePattern) out = out.replace(namePattern, ' ');
+        for (const name of calls) out = neutralizeMacroCalls(out, name);
+        out = out.replace(/\bdelete\s*\[\s*\]/g, 'delete');
+        if (config.stripPointerToMemberForParse === true) {
+          out = out.replace(/\b[A-Za-z_]\w*::\*/g, '*');
+          out = out.replace(/\.\*\s*\(/g, '.op_star(');
+          out = out.replace(/->\*/g, '->op_star');
+        }
+      }
+      return out;
+    },
+  };
 }
 
 export async function validateIncrementalSymbols(projectRoot, { graph, intermediateDir } = {}) {
@@ -359,7 +531,10 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       }
       // :./ keeps git-show relative to projectRoot, including monorepo subdirectories.
       const headContent = git(projectRoot, ['show', `${plan.headCommit}:./${path}`]);
-      const evidence = { head: parser.analyzeFileStrict(path, stripper ? stripper.strip(headContent) : headContent) };
+      const cleaned = stripper ? stripper.strip(headContent) : headContent;
+      const head = parser.analyzeFileStrict(path, cleaned);
+      collectGapSymbols(cleaned, head);
+      const evidence = { head };
       evidenceByPath.set(path, evidence);
       return evidence.head;
     };
@@ -368,7 +543,9 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       const evidence = evidenceByPath.get(path);
       if (!evidence.base) {
         const oldContent = git(projectRoot, ['show', `${plan.baseCommit}:./${path}`]);
-        evidence.base = parser.analyzeFileStrict(path, stripper ? stripper.strip(oldContent) : oldContent);
+        const cleaned = stripper ? stripper.strip(oldContent) : oldContent;
+        evidence.base = parser.analyzeFileStrict(path, cleaned);
+        collectGapSymbols(cleaned, evidence.base);
       }
       return evidence;
     };
