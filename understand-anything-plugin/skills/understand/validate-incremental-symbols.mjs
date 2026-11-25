@@ -1,6 +1,6 @@
 /** Shared merge/finalize gate. Reports evidence; never restores old graph data. */
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -268,6 +268,30 @@ function preservedByDeclaration(node, current, baseSource, headSource) {
     && headSource.some(symbol => declarationMatches(symbol, node));
 }
 
+// Legacy graphs can qualify a free function with a class that never owned it.
+// Treat that as an identity correction when both revisions declare exactly one
+// free function with the same name at an overlapping range, and the corrected
+// free node survives in the new graph. A genuinely missing declaration or node
+// still blocks.
+function correctedFreeIdentity(node, current, baseSource, headSource) {
+  const { owner, name } = declarationParts(node);
+  if (owner === null) return false;
+  const freeDeclaration = source => {
+    const matches = source.filter(symbol => symbol.kind === 'callable' && (symbol.owner === null || symbol.owner === '')
+      && qualifiedName(String(symbol.name).replace(/\(.*$/, '')).replace(/_\d+$/, '') === name);
+    if (matches.length !== 1) return null;
+    const range = node.lineRange;
+    const symbol = matches[0];
+    if (Array.isArray(range) && Array.isArray(symbol.lineRange)
+      && !(symbol.lineRange[0] <= range[1] && symbol.lineRange[1] >= range[0])) return null;
+    return symbol;
+  };
+  if (!freeDeclaration(baseSource) || !freeDeclaration(headSource)) return false;
+  return current.nodes.some(candidate => symbolKind(candidate) === 'callable'
+    && qualifiedName(candidate.name) === name
+    && normalizePath(candidate.filePath) === normalizePath(node.filePath));
+}
+
 export function compareFileSymbols(previous, current, baseEvidence, headEvidence, sameRevision = false) {
   const oldSymbols = previous.nodes.filter(symbolKind);
   const newSymbols = current.nodes.filter(symbolKind);
@@ -287,7 +311,8 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
       entry.reason = 'Strict parser lacks valid scoped symbol evidence; rebuild the core package';
     } else if (!old || baseEvidence?.status !== 'succeeded' || headEvidence?.status !== 'succeeded') {
       if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded'
-        && preservedByDeclaration(node, current, baseSource, headSource)) continue;
+        && (preservedByDeclaration(node, current, baseSource, headSource)
+          || correctedFreeIdentity(node, current, baseSource, headSource))) continue;
       entry.reason = 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed';
     } else if (baseEvidence.language === 'cpp' && old.name.includes('::')) {
       entry.reason = 'Compound C++ qualification does not establish a verified receiver identity';
@@ -415,6 +440,33 @@ function parseIdentifierList(config, key) {
   return [...new Set(list)];
 }
 
+function parseExtensionList(config, key) {
+  const list = config[key] ?? [];
+  if (!Array.isArray(list)) throw new Error(`${key} must be an array of extensions`);
+  for (const ext of list) {
+    if (typeof ext !== 'string' || !/^\.[A-Za-z0-9_]+$/.test(ext)) {
+      throw new Error(`${key} entries must look like ".c", got: ${JSON.stringify(ext)}`);
+    }
+  }
+  return [...new Set(list.map(ext => ext.toLowerCase()))];
+}
+
+function parseMacroAliases(config, key) {
+  const aliases = config[key] ?? {};
+  if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases)) {
+    throw new Error(`${key} must be an object of identifier replacements`);
+  }
+  return Object.entries(aliases).map(([from, to]) => {
+    if (!IDENTIFIER_PATTERN.test(from)) {
+      throw new Error(`${key} keys must be identifiers, got: ${JSON.stringify(from)}`);
+    }
+    if (typeof to !== 'string' || !to.trim()) {
+      throw new Error(`${key}.${from} must be a non-empty replacement, got: ${JSON.stringify(to)}`);
+    }
+    return [`${from}->${to}`, new RegExp(`\\b${from}\\b`, 'g'), to];
+  });
+}
+
 // Keep only the branches the configured build would compile, blanking the rest
 // while preserving line numbering. Unknown #if expressions are treated as false.
 function resolveConditionals(content, defined) {
@@ -484,13 +536,26 @@ function loadParseMacroStripper(uaDir) {
   const names = parseIdentifierList(config, 'stripMacrosForParse');
   const calls = parseIdentifierList(config, 'neutralizeCallsForParse');
   const defined = parseIdentifierList(config, 'definedMacrosForParse');
+  const aliases = parseMacroAliases(config, 'macroAliasesForParse');
+  const cxxExtensions = parseExtensionList(config, 'cxxExtensionsForParse');
   const namePattern = names.length ? new RegExp(`\\b(?:${names.join('|')})\\b`, 'g') : null;
   return {
-    macros: [...names, ...calls.map(name => `${name}()`), ...defined.map(name => `defined:${name}`)],
+    macros: [
+      ...names,
+      ...calls.map(name => `${name}()`),
+      ...defined.map(name => `defined:${name}`),
+      ...aliases.map(([label]) => label),
+      ...cxxExtensions.map(ext => `cxx:${ext}`),
+    ],
+    // Parse these extensions with the C++ grammar; GoldenDB compiles C sources
+    // as C++ and uses templates/references/spellings the C grammar rejects.
+    parsePath: path => (cxxExtensions.includes(extname(path).toLowerCase()) ? `${path}.cpp` : path),
     strip: content => {
       let out = content.replace(/\r\n/g, '\n');
-      if (names.length || calls.length || defined.length || config.stripPointerToMemberForParse === true) {
+      if (names.length || calls.length || defined.length || aliases.length
+        || config.stripPointerToMemberForParse === true) {
         out = resolveConditionals(out, new Set(defined));
+        for (const [, pattern, replacement] of aliases) out = out.replace(pattern, replacement);
         if (namePattern) out = out.replace(namePattern, ' ');
         for (const name of calls) out = neutralizeMacroCalls(out, name);
         out = out.replace(/\bdelete\s*\[\s*\]/g, 'delete');
@@ -532,7 +597,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       // :./ keeps git-show relative to projectRoot, including monorepo subdirectories.
       const headContent = git(projectRoot, ['show', `${plan.headCommit}:./${path}`]);
       const cleaned = stripper ? stripper.strip(headContent) : headContent;
-      const head = parser.analyzeFileStrict(path, cleaned);
+      const head = parser.analyzeFileStrict(stripper ? stripper.parsePath(path) : path, cleaned);
       collectGapSymbols(cleaned, head);
       const evidence = { head };
       evidenceByPath.set(path, evidence);
@@ -544,7 +609,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       if (!evidence.base) {
         const oldContent = git(projectRoot, ['show', `${plan.baseCommit}:./${path}`]);
         const cleaned = stripper ? stripper.strip(oldContent) : oldContent;
-        evidence.base = parser.analyzeFileStrict(path, cleaned);
+        evidence.base = parser.analyzeFileStrict(stripper ? stripper.parsePath(path) : path, cleaned);
         collectGapSymbols(cleaned, evidence.base);
       }
       return evidence;
