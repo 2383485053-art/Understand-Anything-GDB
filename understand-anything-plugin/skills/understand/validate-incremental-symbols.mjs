@@ -99,8 +99,8 @@ function compatibleEvidence(records, symbol) {
 // entries, macro-shaped declarations); the strict parser reports those as
 // anonymous callable coverage gaps. Recover the declared identifier from the
 // gap's source range so a baseline node can still be matched to it.
-const NON_DECLARATION_CALLS = new Set(['if', 'for', 'while', 'switch', 'return', 'sizeof', 'catch']);
-const DECLARATION_PATTERN = /(?:^|[^\w:])(?:([A-Za-z_]\w*)::)*([A-Za-z_]\w*)\s*\(/;
+const isCFamily = language => language === 'c' || language === 'cpp';
+const DECLARATION_PATTERN = /^\s*(?:template\s*<[^<>{}();]+>\s*)?(?:[A-Za-z_]\w*(?:::\w+)*(?:\s+|(?=[*&])))+[\s*&]*(?:([A-Za-z_]\w*)::)?([A-Za-z_]\w*)\s*\(/;
 
 function collectGapSymbols(content, evidence) {
   const gaps = evidence.symbolEvidence?.coverage?.gaps;
@@ -108,20 +108,12 @@ function collectGapSymbols(content, evidence) {
   const lines = content.split('\n');
   const recovered = [];
   for (const gap of gaps) {
-    if (gap.kind !== 'callable' || gap.name !== null || !validScope(gap.scope) || !validRange(gap.lineRange)) continue;
-    for (let index = gap.lineRange[0] - 1; index < Math.min(gap.lineRange[1], lines.length); index++) {
-      const trimmed = lines[index].trim();
-      if (trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*')) continue;
-      const match = lines[index].match(DECLARATION_PATTERN);
-      if (!match || NON_DECLARATION_CALLS.has(match[2])) continue;
-      recovered.push({
-        kind: 'callable',
-        owner: match[1] ?? scopeOwner(gap.scope),
-        name: match[2],
-        lineRange: gap.lineRange,
-      });
-      break;
-    }
+    if (gap.kind !== 'callable' || gap.name !== null || !['class', 'file'].includes(gap.scope?.kind)
+      || gap.reason !== 'Callable declaration is not covered by structural extraction' || !validRange(gap.lineRange)) continue;
+    const declaration = lines.slice(gap.lineRange[0] - 1, gap.lineRange[1]).join('\n').match(DECLARATION_PATTERN);
+    if (declaration) recovered.push({
+      kind: 'callable', owner: declaration[1] ?? scopeOwner(gap.scope), name: declaration[2], lineRange: gap.lineRange,
+    });
   }
   if (recovered.length) evidence.gapSymbols = recovered;
 }
@@ -131,7 +123,8 @@ function sourceSymbols(evidence) {
   const { functions, classes } = evidence.structure;
   const symbols = [];
   for (const fn of functions) {
-    if (fn.owner !== undefined) symbols.push({ kind: 'callable', owner: fn.owner, name: fn.name, lineRange: fn.lineRange });
+    if (fn.owner !== undefined) symbols.push({ kind: 'callable', owner: fn.owner, name: fn.name, lineRange: fn.lineRange,
+      signature: fn.signature });
   }
   // Supplementary identities come from AST scope, never guessed by line-range
   // containment (which cannot distinguish same-line free functions/methods).
@@ -195,24 +188,28 @@ function classOwners(node, graph) {
   return graph.nodes.filter(parent => parent.type === 'class' && parents.has(parent.id));
 }
 
-function hasPreservedIdentity(node, previous, current, sameRevision = false) {
+function survivingNode(node, previous, current) {
   const candidate = current.nodes.find(candidate => candidate.id === node.id
     && symbolKind(candidate) === symbolKind(node) && candidate.name === node.name);
-  if (!candidate) return false;
+  if (!candidate) return null;
   const owners = (item, graph) => classOwners(item, graph)
     .map(owner => JSON.stringify([owner.id, owner.name])).sort();
-  const oldOwners = owners(node, previous);
-  if (JSON.stringify(oldOwners) !== JSON.stringify(owners(candidate, current))) return false;
+  return JSON.stringify(owners(node, previous)) === JSON.stringify(owners(candidate, current)) ? candidate : null;
+}
+
+function hasPreservedIdentity(node, previous, current, sameRevision = false) {
+  const candidate = survivingNode(node, previous, current);
+  if (!candidate) return false;
   // An unowned callable cannot prove its scope: missing class nodes may itself
   // be analyzer under-reporting. Across revisions always verify it in source.
   // Within one HEAD, identical descriptors preserve existing current refs;
   // changed source locations still require matching against that HEAD.
-  if (symbolKind(node) === 'callable' && oldOwners.length === 0
+  if (symbolKind(node) === 'callable' && classOwners(node, previous).length === 0
     && (!sameRevision || JSON.stringify(node.lineRange) !== JSON.stringify(candidate.lineRange))) return false;
   return true;
 }
 
-function resolveSymbol(node, graph, symbols) {
+function symbolCandidates(node, graph, symbols) {
   const kind = symbolKind(node);
   const names = nodeNames(node);
   let candidates = symbols.filter(symbol => symbol.kind === kind && (
@@ -231,6 +228,11 @@ function resolveSymbol(node, graph, symbols) {
       && node.lineRange[1] <= symbol.lineRange[1]);
     if (located.length === 1) candidates = located;
   }
+  return candidates;
+}
+
+function resolveSymbol(node, graph, symbols) {
+  const candidates = symbolCandidates(node, graph, symbols);
   return candidates.length === 1 && candidates[0].owner !== null ? candidates[0] : null;
 }
 
@@ -247,25 +249,36 @@ function declarationParts(node) {
     : { owner: null, name: qualified };
 }
 
-function declarationMatches(symbol, node) {
-  if (symbol.kind !== 'callable') return false;
-  const { owner, name } = declarationParts(node);
-  const symbolName = qualifiedName(String(symbol.name).replace(/\(.*$/, '')).replace(/_\d+$/, '');
-  if (symbolName !== name) return false;
-  return owner === null || (symbol.owner !== null && qualifiedName(symbol.owner) === owner);
+function declarationFamily(node, graph, source) {
+  let candidates = symbolCandidates(node, graph, source);
+  if (!candidates.length) {
+    const { owner, name } = declarationParts(node);
+    candidates = symbolCandidates({ ...node, name: owner ? `${owner}.${name}` : name }, graph, source);
+  }
+  const first = candidates[0];
+  if (!first || first.owner === null || first.name.includes('::') || ambiguousOwner(first, source)) return null;
+  const key = symbolKey(first);
+  return candidates.every(symbol => symbolKey(symbol) === key) ? first : null;
 }
 
-// Duplicate legacy nodes (one source declaration represented by both a bare and
-// a qualified graph node) and collapsed overload sets make a unique per-node
-// mapping impossible, even though nothing was lost. The node must still exist
-// unchanged in the new graph, and the declaration family must exist at both
-// revisions; a genuinely dropped node or an absent declaration still blocks.
-function preservedByDeclaration(node, current, baseSource, headSource) {
-  const survivor = current.nodes.find(candidate => candidate.id === node.id
-    && symbolKind(candidate) === symbolKind(node) && candidate.name === node.name);
+// An unchanged legacy node may represent duplicate graph bindings or a whole C++ overload family.
+function preservedByDeclaration(node, previous, current, baseSource, headSource) {
+  if (symbolKind(node) !== 'callable') return false;
+  const survivor = survivingNode(node, previous, current);
   if (!survivor) return false;
-  return baseSource.some(symbol => declarationMatches(symbol, node))
-    && headSource.some(symbol => declarationMatches(symbol, node));
+  const base = declarationFamily(node, previous, baseSource);
+  const head = declarationFamily(survivor, current, headSource);
+  if (!base || !head || symbolKey(base) !== symbolKey(head)) return false;
+  if (!node.name.includes('(')) return true;
+  const members = source => source.filter(symbol => symbolKey(symbol) === symbolKey(base));
+  const before = members(baseSource), after = members(headSource);
+  // A signature-bearing graph node names one overload, even when its ID survives.
+  const signatureAt = (family, descriptor) => {
+    const located = family.filter(symbol => JSON.stringify(symbol.lineRange) === JSON.stringify(descriptor.lineRange));
+    return located.length === 1 ? located[0].signature : null;
+  };
+  const signature = signatureAt(before, node);
+  return Boolean(signature) && signature === signatureAt(after, survivor);
 }
 
 // Legacy graphs can qualify a free function with a class that never owned it.
@@ -275,21 +288,18 @@ function preservedByDeclaration(node, current, baseSource, headSource) {
 // still blocks.
 function correctedFreeIdentity(node, current, baseSource, headSource) {
   const { owner, name } = declarationParts(node);
-  if (owner === null) return false;
+  if (symbolKind(node) !== 'callable' || owner === null || !validRange(node.lineRange)) return false;
   const freeDeclaration = source => {
-    const matches = source.filter(symbol => symbol.kind === 'callable' && (symbol.owner === null || symbol.owner === '')
-      && qualifiedName(String(symbol.name).replace(/\(.*$/, '')).replace(/_\d+$/, '') === name);
-    if (matches.length !== 1) return null;
-    const range = node.lineRange;
-    const symbol = matches[0];
-    if (Array.isArray(range) && Array.isArray(symbol.lineRange)
-      && !(symbol.lineRange[0] <= range[1] && symbol.lineRange[1] >= range[0])) return null;
-    return symbol;
+    const matches = source.filter(symbol => symbol.kind === 'callable' && symbol.name === name);
+    if (matches.some(symbol => symbol.owner === null || qualifiedName(symbol.owner) === owner)) return false;
+    const free = matches.filter(symbol => symbol.owner === '');
+    return free.length === 1 && validRange(free[0].lineRange) && free[0].lineRange[0] <= node.lineRange[1]
+      && free[0].lineRange[1] >= node.lineRange[0];
   };
   if (!freeDeclaration(baseSource) || !freeDeclaration(headSource)) return false;
-  return current.nodes.some(candidate => symbolKind(candidate) === 'callable'
-    && qualifiedName(candidate.name) === name
-    && normalizePath(candidate.filePath) === normalizePath(node.filePath));
+  const survivors = current.nodes.filter(candidate => symbolKind(candidate) === 'callable'
+    && candidate.name === name && normalizePath(candidate.filePath) === normalizePath(node.filePath));
+  return survivors.length === 1 && resolveSymbol(survivors[0], current, headSource)?.owner === '';
 }
 
 export function compareFileSymbols(previous, current, baseEvidence, headEvidence, sameRevision = false) {
@@ -302,6 +312,8 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
   const missing = [];
   const replacements = [];
   const evidenceValid = validSupplement(baseEvidence) && validSupplement(headEvidence);
+  const cFamily = isCFamily(baseEvidence?.language) && baseEvidence.language === headEvidence?.language
+    && baseEvidence.status === 'succeeded' && headEvidence.status === 'succeeded' && evidenceValid;
   for (let index = 0; index < oldSymbols.length; index++) {
     const node = oldSymbols[index];
     if (hasPreservedIdentity(node, previous, current, sameRevision)) continue;
@@ -310,8 +322,7 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
     if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded' && !evidenceValid) {
       entry.reason = 'Strict parser lacks valid scoped symbol evidence; rebuild the core package';
     } else if (!old || baseEvidence?.status !== 'succeeded' || headEvidence?.status !== 'succeeded') {
-      if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded'
-        && (preservedByDeclaration(node, current, baseSource, headSource)
+      if (cFamily && (preservedByDeclaration(node, previous, current, baseSource, headSource)
           || correctedFreeIdentity(node, current, baseSource, headSource))) continue;
       entry.reason = 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed';
     } else if (baseEvidence.language === 'cpp' && old.name.includes('::')) {
@@ -319,20 +330,9 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
     } else if ([old.name, old.owner].some(name => name.includes('\\') || name.includes('`') || name.startsWith('@')
       || name.startsWith('r#') || name.normalize('NFKC') !== name)) {
       entry.reason = 'Old source spelling does not establish a stable name or owner';
-    } else if (oldMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old)).length !== 1) {
-      if (preservedByDeclaration(node, current, baseSource, headSource)) continue;
-      entry.reason = 'Old source identity or graph binding is ambiguous';
-    } else if (baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length > 1) {
-      // The graph collapses overload sets into one node, so which overload a
-      // node stands for cannot be decided — and does not need to be. When that
-      // single node survives with unchanged identity and HEAD still declares
-      // members of the same kind/owner/name set, no graph-level symbol is lost.
-      const survivors = headSource.filter(symbol => symbolKey(symbol) === symbolKey(old));
-      const survivor = newSymbols.find(candidate => candidate.id === node.id
-        && symbolKind(candidate) === symbolKind(node) && candidate.name === node.name);
-      const ownerKey = (item, graph) => JSON.stringify(classOwners(item, graph)
-        .map(owner => [owner.id, owner.name]).sort());
-      if (survivors.length > 0 && survivor && ownerKey(node, previous) === ownerKey(survivor, current)) continue;
+    } else if (oldMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old)).length !== 1
+      || baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length !== 1) {
+      if (cFamily && preservedByDeclaration(node, previous, current, baseSource, headSource)) continue;
       entry.reason = 'Old source identity or graph binding is ambiguous';
     } else {
       const matches = headSource.filter(symbol => symbolKey(symbol) === symbolKey(old));
@@ -588,6 +588,26 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
     report.graphHash = createHash('sha256').update(JSON.stringify(graph)).digest('hex');
     let parser;
     const evidenceByPath = new Map();
+    const languages = core.LanguageRegistry.createDefault();
+    const parseSource = (path, content) => {
+      const parsePath = stripper.parsePath(path);
+      if (!isCFamily(languages.getByExtension(extname(parsePath))?.id)) return parser.analyzeFileStrict(path, content);
+      const cleaned = stripper.strip(content);
+      const evidence = parser.analyzeFileStrict(parsePath, cleaned);
+      const lines = content.split('\n');
+      if (lines.length === cleaned.split('\n').length) {
+        for (const fn of evidence.structure?.functions ?? []) {
+          const text = lines.slice(fn.lineRange[0] - 1, fn.lineRange[1]).join('\n');
+          // A constructor's member initializer list starts after its signature.
+          const header = text.match(/^\s*([^(){};#=]+\([^(){};#=]*\)\s*(?:const\s*)?)(?:\{|:(?!:))/);
+          if (!header) continue;
+          const declarator = header[1].split('(')[0].trimEnd().split(/[\s*&]+/).at(-1);
+          if (declarator === fn.name || declarator === `${fn.owner}::${fn.name}`) fn.signature = header[1].trim();
+        }
+      }
+      collectGapSymbols(cleaned, evidence);
+      return evidence;
+    };
     const parseHead = async path => {
       if (evidenceByPath.get(path)?.head) return evidenceByPath.get(path).head;
       if (!parser) {
@@ -596,10 +616,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       }
       // :./ keeps git-show relative to projectRoot, including monorepo subdirectories.
       const headContent = git(projectRoot, ['show', `${plan.headCommit}:./${path}`]);
-      const cleaned = stripper ? stripper.strip(headContent) : headContent;
-      const head = parser.analyzeFileStrict(stripper ? stripper.parsePath(path) : path, cleaned);
-      collectGapSymbols(cleaned, head);
-      const evidence = { head };
+      const evidence = { head: parseSource(path, headContent) };
       evidenceByPath.set(path, evidence);
       return evidence.head;
     };
@@ -608,9 +625,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       const evidence = evidenceByPath.get(path);
       if (!evidence.base) {
         const oldContent = git(projectRoot, ['show', `${plan.baseCommit}:./${path}`]);
-        const cleaned = stripper ? stripper.strip(oldContent) : oldContent;
-        evidence.base = parser.analyzeFileStrict(stripper ? stripper.parsePath(path) : path, cleaned);
-        collectGapSymbols(cleaned, evidence.base);
+        evidence.base = parseSource(path, oldContent);
       }
       return evidence;
     };

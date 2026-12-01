@@ -295,6 +295,73 @@ describe('incremental symbol publication gate', { timeout: 30_000 }, () => {
     expect(f.persisted()).toEqual(before);
   });
 
+  it('validates GoldenDB macro dialects without rewriting other languages or accepting missing graph nodes', () => {
+    const path = 'src/sample.c';
+    const ts = 'src/other.ts';
+    const source = ['#ifdef GDB_BUILD', 'GDB_API GDB_RESULT keep(int &n) { return GDB_CAST(int, nested(n)); }',
+      '#else', 'invalid !! ???', '#endif', 'GDB_API GDB_RESULT gone(int &n) { return n; }', ''].join('\r\n');
+    const f = symbolFixture(1, { [path]: source, [ts]: 'function GDB_API() {}' });
+    const updated = source.replace('nested(n)', 'nested(n + 1)').split('GDB_API GDB_RESULT gone')[0];
+    writeProjectFile(f.root, path, updated);
+    const headCommit = commit(f.root, 'remove gone');
+    const symbol = (filePath, name, line) => ({ filePath, name, type: 'function', id: `function:${filePath}:${name}`, lineRange: [line, line] });
+    const keep = symbol(path, 'keep', 2), gone = symbol(path, 'gone', 6), other = symbol(ts, 'GDB_API', 1);
+    const renamed = { ...keep, id: `func:${path}:keep` };
+    const commits = { baseCommit: f.baseCommit, headCommit };
+    f.write('incremental-plan.json', { ...commits, filesToReanalyze: [path, ts], deletedFiles: [] });
+    const configure = config => writeFileSync(join(f.dataDir, 'config.json'), JSON.stringify(config));
+    configure({ stripMacrosForParse: ['GDB_API'], macroAliasesForParse: { GDB_RESULT: 'int' },
+      neutralizeCallsForParse: ['GDB_CAST'], definedMacrosForParse: ['GDB_BUILD'], cxxExtensionsForParse: ['.c'] });
+    const validate = (baseline, nodes, status) => {
+      f.write('incremental-symbol-baseline.json', { version: 1, ...commits, files: [
+        { filePath: path, nodes: baseline, edges: [] }, { filePath: ts, nodes: [other], edges: [] },
+      ] });
+      f.write('assembled-graph.json', { nodes: [...nodes, other], edges: [] });
+      const result = spawnSync(process.execPath, [join(skillDir, 'validate-incremental-symbols.mjs'), f.root], { encoding: 'utf8' });
+      expect(result.status, result.stderr).toBe(status);
+      return result;
+    };
+    validate([keep, gone], [renamed], 0);
+    const report = f.read('incremental-symbol-report.json');
+    expect(report.files[0].replacements).toEqual([{ oldId: keep.id, newId: renamed.id }]);
+    expect(report.files[0].missing).toMatchObject([{ name: 'gone', status: 'deleted' }]);
+    expect(report.files[1].missing).toEqual([]);
+    validate([keep], [], 1);
+    expect(f.read('incremental-symbol-report.json').files[0].missing[0].status).toBe('still-present');
+    validate([symbol(path, 'Legacy.keep', 2)], [keep], 0);
+    configure({});
+    validate([keep], [renamed], 1);
+    expect(f.read('incremental-symbol-report.json').files[0].missing[0].status).toBe('unknown');
+    configure({ stripMacrosForParse: ['bad-name'] });
+    expect(validate([keep], [renamed], 1).stderr).toContain('stripMacrosForParse entries must be identifiers');
+    expect(readFileSync(join(f.root, path), 'utf8')).toBe(updated);
+  });
+
+  it('recovers a C++ template in a .c file and blocks graph IDs rebound to other overloads', () => {
+    const path = 'src/replay.c';
+    const source = ['void A::run(int n) {}', 'void A::run(int n, int m) {}', 'void run(int n) {}',
+      'template <typename In, typename Out> bool convert(In input, Out &value) { return true; }',
+      'A::A() : value(0) {}', 'A::A(int n) : value(n) {}'].join('\n');
+    const { root, baseCommit } = setupRepository({ [path]: source });
+    writeProjectFile(root, path, '\n' + source.replace('int n) {}', 'int n) { (void)n; }'));
+    const headCommit = commit(root, 'move declarations and update the first overload body');
+    const dir = join(root, '.ua', 'intermediate');
+    const write = (name, value) => writeFileSync(join(dir, name), JSON.stringify(value));
+    writeFileSync(join(root, '.ua', 'config.json'), JSON.stringify({ cxxExtensionsForParse: ['.c'] }));
+    const symbol = (name, line) => ({ name, type: 'function', filePath: path, id: `function:${path}:${name}`, lineRange: [line, line] });
+    const before = [symbol('A::run(int)', 1), symbol('run', 3), symbol('convert', 4), symbol('A::A()', 5)];
+    write('incremental-plan.json', { baseCommit, headCommit, filesToReanalyze: [path] });
+    write('incremental-symbol-baseline.json', { version: 1, baseCommit, headCommit, files: [{ filePath: path, nodes: before, edges: [] }] });
+    const cli = [join(skillDir, 'validate-incremental-symbols.mjs'), root];
+    const preserved = [symbol('convert', 5), symbol('A::A()', 6)];
+    write('assembled-graph.json', { nodes: [symbol('A::run(int)', 2), symbol('run', 4), ...preserved], edges: [] });
+    run(process.execPath, cli, root);
+    write('assembled-graph.json', { nodes: [symbol('A::run(int)', 3), symbol('run', 2), ...preserved], edges: [] });
+    expect(spawnSync(process.execPath, cli).status).toBe(1);
+    const report = JSON.parse(readFileSync(join(dir, 'incremental-symbol-report.json'), 'utf8'));
+    expect(report.files[0].missing.map(n => n.name)).toEqual(['A::run(int)', 'run']);
+  });
+
   it('reanalyzes changed Rust trait identities and blocks publication with unresolved receivers', () => {
     const path = 'src/method.rs';
     const f = symbolFixture(2, { [path]: 'impl TraitA for A { fn run(&self) {} }\n' });

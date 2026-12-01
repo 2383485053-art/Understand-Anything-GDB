@@ -230,6 +230,35 @@ describe('incremental symbol matching', () => {
     expect(result.missing.map(entry => entry.status)).toEqual(['unknown', 'unknown']);
   });
 
+  it('preserves a C++ overload family and duplicate graph nodes only for the same owner', () => {
+    const filePath = 'a.cpp';
+    const bare = node('run', { id: 'function:a.cpp:run', filePath });
+    const qualified = node('A.run', { id: 'function:a.cpp:A.run', filePath });
+    const run = owner => `void ${owner}::run(int) {}\nvoid ${owner}::run(double) {}\n`;
+    const check = (before, after, nodes) => compareFileSymbols(graph(nodes), graph(nodes),
+      parser.analyzeFileStrict(filePath, before), parser.analyzeFileStrict(filePath, after));
+    expect(check(run('A'), 'void A::run(double) {}', [bare, qualified]).missing).toEqual([]);
+    expect(check(run('A'), run('B'), [bare]).missing[0].status).toBe('unknown');
+    expect(check(run('A') + run('B'), run('A') + run('B'), [bare]).missing[0].status).toBe('unknown');
+    const single = 'void A::run(int) {}';
+    expect(check(single, single, [bare, qualified]).missing).toEqual([]);
+  });
+
+  it('requires a verified, overlapping free declaration and an unowned survivor for C++ legacy correction', () => {
+    const filePath = 'a.cpp';
+    const free = node('run', { id: 'function:a.cpp:run', filePath, lineRange: [1, 1] });
+    const legacy = { ...free, id: 'function:a.cpp:Legacy.run', name: 'Legacy.run' };
+    const evidence = parser.analyzeFileStrict(filePath, 'void run() {}');
+    const check = (old, current, base = evidence) => compareFileSymbols(graph([old]), current, base, evidence).missing;
+    expect(check(legacy, graph([free]))).toEqual([]);
+    expect(check({ ...legacy, lineRange: [4, 4] }, graph([free]))[0].status).toBe('unknown');
+    const unknown = structuredClone(evidence);
+    unknown.structure.functions[0].owner = null;
+    expect(check(legacy, graph([free]), unknown)[0].status).toBe('unknown');
+    const cls = node('Other', { type: 'class', filePath });
+    expect(check(legacy, { ...graph([cls, free]), edges: [{ source: cls.id, target: free.id, type: 'contains' }] })[0].status).toBe('unknown');
+  });
+
   it('keeps overloads ambiguous even when a qualified name is available', () => {
     const result = compare([node('A.run')], [],
       'class A { run() {} run(n: number) {} }', 'class A { keep() {} }');
