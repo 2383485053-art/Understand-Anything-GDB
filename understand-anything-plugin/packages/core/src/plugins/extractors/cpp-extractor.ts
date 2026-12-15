@@ -26,6 +26,23 @@ function unwrapDeclaratorName(node: TreeSitterNode): string | null {
 }
 
 /**
+ * Unwrap return-type declarators (pointer/reference/parenthesized) down to the
+ * function_declarator, so `T *f(...)` and `T &f(...)` are not dropped.
+ */
+function unwrapFunctionDeclarator(node: TreeSitterNode | null): TreeSitterNode | null {
+  let current = node;
+  while (
+    current &&
+    ["pointer_declarator", "reference_declarator", "parenthesized_declarator", "attributed_declarator"].includes(
+      current.type,
+    )
+  ) {
+    current = current.childForFieldName("declarator");
+  }
+  return current && current.type === "function_declarator" ? current : null;
+}
+
+/**
  * Extract the function/method name from a function_declarator node.
  *
  * The declarator field can be:
@@ -262,8 +279,8 @@ export class CppExtractor implements LanguageExtractor {
    * For qualified names (e.g., Server::start), returns just the method name.
    */
   private extractFunctionName(node: TreeSitterNode): string | null {
-    const declNode = node.childForFieldName("declarator");
-    if (!declNode || declNode.type !== "function_declarator") return null;
+    const declNode = unwrapFunctionDeclarator(node.childForFieldName("declarator"));
+    if (!declNode) return null;
 
     const info = extractFuncDeclName(declNode);
     return info ? info.name : null;
@@ -348,9 +365,10 @@ export class CppExtractor implements LanguageExtractor {
 
         if (member.type === "field_declaration") {
           const declNode = member.childForFieldName("declarator");
-          if (declNode && declNode.type === "function_declarator") {
+          const funcDecl = unwrapFunctionDeclarator(declNode);
+          if (funcDecl) {
             // Method declaration (no body)
-            const info = extractFuncDeclName(declNode);
+            const info = extractFuncDeclName(funcDecl);
             if (info) {
               methods.push(info.name);
               if (currentAccess === "public") {
@@ -371,8 +389,8 @@ export class CppExtractor implements LanguageExtractor {
 
         if (member.type === "function_definition") {
           // Inline method definition
-          const funcDecl = member.childForFieldName("declarator");
-          if (funcDecl && funcDecl.type === "function_declarator") {
+          const funcDecl = unwrapFunctionDeclarator(member.childForFieldName("declarator"));
+          if (funcDecl) {
             const info = extractFuncDeclName(funcDecl);
             if (info) {
               methods.push(info.name);
@@ -435,8 +453,8 @@ export class CppExtractor implements LanguageExtractor {
     exports: StructuralAnalysis["exports"],
     methodsByClass: Map<string, string[]>,
   ): void {
-    const funcDecl = node.childForFieldName("declarator");
-    if (!funcDecl || funcDecl.type !== "function_declarator") return;
+    const funcDecl = unwrapFunctionDeclarator(node.childForFieldName("declarator"));
+    if (!funcDecl) return;
 
     const info = extractFuncDeclName(funcDecl);
     if (!info) return;

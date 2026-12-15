@@ -95,6 +95,26 @@ function compatibleEvidence(records, symbol) {
   });
 }
 
+function declaredFamily(node, source) {
+  if (symbolKind(node) !== 'callable') return [];
+  const { owner, name } = declarationParts(node);
+  return source.filter(symbol => symbol.kind === 'callable'
+    && qualifiedName(symbol.name) === qualifiedName(name)
+    && (owner === null || qualifiedName(symbol.owner) === qualifiedName(owner)));
+}
+
+// The published graph collapses C++ overload families into one node. When every
+// member of that family is absent at HEAD, the family itself is deleted; base
+// per-overload ambiguity cannot prove the node still exists.
+function deletedOverloadFamily(node, baseSource, headSource, headEvidence) {
+  if (symbolKind(node) !== 'callable' || headEvidence?.status !== 'succeeded') return false;
+  const base = declaredFamily(node, baseSource);
+  if (base.length === 0 || declaredFamily(node, headSource).length > 0) return false;
+  const symbol = { kind: 'callable', owner: base[0].owner, name: base[0].name };
+  return compatibleEvidence(headEvidence.symbolEvidence?.coverage?.gaps ?? [], symbol).length === 0
+    && compatibleEvidence(headEvidence.symbolEvidence?.effects ?? [], symbol).length === 0;
+}
+
 // Some dialects defeat structural extraction entirely (pointer-return pthread
 // entries, macro-shaped declarations); the strict parser reports those as
 // anonymous callable coverage gaps. Recover the declared identifier from the
@@ -179,6 +199,8 @@ function nodeNames(node) {
   if (typeof node.id === 'string' && node.id.includes(marker)) {
     names.add(qualifiedName(node.id.slice(node.id.indexOf(marker) + marker.length)));
   }
+  // A `#N` suffix only disambiguates duplicate node IDs in the graph.
+  for (const name of [...names]) names.add(name.replace(/#\d+$/, ''));
   return names;
 }
 
@@ -241,7 +263,7 @@ function resolveSymbol(node, graph, symbols) {
 // names carry parameter lists (`operator<(const key&)`). Reduce both the graph
 // node and a source symbol to (owner, name) for a structural family match.
 function declarationParts(node) {
-  const raw = String(node.name ?? '').replace(/_\d+$/, '').replace(/\(.*$/, '');
+  const raw = String(node.name ?? '').replace(/#\d+$/, '').replace(/_\d+$/, '').replace(/\(.*$/, '');
   const qualified = qualifiedName(raw);
   const separator = qualified.lastIndexOf('.');
   return separator >= 0
@@ -322,9 +344,12 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
     if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded' && !evidenceValid) {
       entry.reason = 'Strict parser lacks valid scoped symbol evidence; rebuild the core package';
     } else if (!old || baseEvidence?.status !== 'succeeded' || headEvidence?.status !== 'succeeded') {
-      if (cFamily && (preservedByDeclaration(node, previous, current, baseSource, headSource)
+      if (cFamily && deletedOverloadFamily(node, baseSource, headSource, headEvidence)) {
+        entry.status = 'deleted';
+        entry.reason = 'Every declaration in the collapsed overload family is absent at HEAD';
+      } else if (cFamily && (preservedByDeclaration(node, previous, current, baseSource, headSource)
           || correctedFreeIdentity(node, current, baseSource, headSource))) continue;
-      entry.reason = 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed';
+      else entry.reason = 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed';
     } else if (baseEvidence.language === 'cpp' && old.name.includes('::')) {
       entry.reason = 'Compound C++ qualification does not establish a verified receiver identity';
     } else if ([old.name, old.owner].some(name => name.includes('\\') || name.includes('`') || name.startsWith('@')
@@ -332,8 +357,11 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
       entry.reason = 'Old source spelling does not establish a stable name or owner';
     } else if (oldMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old)).length !== 1
       || baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length !== 1) {
-      if (cFamily && preservedByDeclaration(node, previous, current, baseSource, headSource)) continue;
-      entry.reason = 'Old source identity or graph binding is ambiguous';
+      if (cFamily && deletedOverloadFamily(node, baseSource, headSource, headEvidence)) {
+        entry.status = 'deleted';
+        entry.reason = 'Every declaration in the collapsed overload family is absent at HEAD';
+      } else if (cFamily && preservedByDeclaration(node, previous, current, baseSource, headSource)) continue;
+      else entry.reason = 'Old source identity or graph binding is ambiguous';
     } else {
       const matches = headSource.filter(symbol => symbolKey(symbol) === symbolKey(old));
       const graphMatches = newMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old));
@@ -479,6 +507,8 @@ function resolveConditionals(content, defined) {
     if (expression === '0') return false;
     const use = expression.match(/^(!)?\s*defined\s*\(\s*([A-Za-z_]\w*)\s*\)$/);
     if (use) return defined.has(use[2]) ? !use[1] : Boolean(use[1]);
+    // `#if FEATURE` on a bare identifier: assume the configured macros are on.
+    if (/^[A-Za-z_]\w*$/.test(expression)) return defined.has(expression);
     return false;
   };
   return content.split('\n').map(line => {
@@ -538,6 +568,7 @@ function loadParseMacroStripper(uaDir) {
   const defined = parseIdentifierList(config, 'definedMacrosForParse');
   const aliases = parseMacroAliases(config, 'macroAliasesForParse');
   const cxxExtensions = parseExtensionList(config, 'cxxExtensionsForParse');
+  const statementMacros = parseIdentifierList(config, 'stripStatementMacrosForParse');
   const namePattern = names.length ? new RegExp(`\\b(?:${names.join('|')})\\b`, 'g') : null;
   return {
     macros: [
@@ -546,15 +577,19 @@ function loadParseMacroStripper(uaDir) {
       ...defined.map(name => `defined:${name}`),
       ...aliases.map(([label]) => label),
       ...cxxExtensions.map(ext => `cxx:${ext}`),
+      ...statementMacros.map(name => `line:${name}`),
     ],
     // Parse these extensions with the C++ grammar; GoldenDB compiles C sources
     // as C++ and uses templates/references/spellings the C grammar rejects.
     parsePath: path => (cxxExtensions.includes(extname(path).toLowerCase()) ? `${path}.cpp` : path),
     strip: content => {
       let out = content.replace(/\r\n/g, '\n');
-      if (names.length || calls.length || defined.length || aliases.length
+      if (names.length || calls.length || defined.length || aliases.length || statementMacros.length
         || config.stripPointerToMemberForParse === true) {
         out = resolveConditionals(out, new Set(defined));
+        for (const name of statementMacros) {
+          out = out.replace(new RegExp(`^[ \\t]*${name}\\b[^\\n]*`, 'gm'), '');
+        }
         for (const [, pattern, replacement] of aliases) out = out.replace(pattern, replacement);
         if (namePattern) out = out.replace(namePattern, ' ');
         for (const name of calls) out = neutralizeMacroCalls(out, name);
