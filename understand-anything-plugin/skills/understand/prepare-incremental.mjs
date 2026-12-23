@@ -62,6 +62,10 @@ const {
 const SCAN_SCRIPT = join(__dirname, 'scan-project.mjs');
 const IMPORT_SCRIPT = join(__dirname, 'extract-import-map.mjs');
 const GENERATED_ROOTS = new Set(['.ua', '.understand-anything']);
+// C/C++ structural fingerprints miss macro/header changes and treat
+// implementation-only edits as cosmetic. Any content change in these files
+// must reach the analyzer so summaries and line ranges stay accurate.
+const CONTENT_ONLY_FINGERPRINT_LANGUAGES = new Set(['c', 'cpp']);
 const WHOLE_FILE_TYPES = new Set([
   'file',
   'config',
@@ -300,7 +304,11 @@ async function buildCurrentFingerprints(projectRoot, paths, headCommit) {
     const registry = new PluginRegistry();
     registry.register(treeSitter);
     registerAllParsers(registry);
-    const structuralFingerprintLanguages = new Set(tsConfigs.map(config => config.id));
+    const structuralFingerprintLanguages = new Set(
+      tsConfigs
+        .map(config => config.id)
+        .filter(id => !CONTENT_ONLY_FINGERPRINT_LANGUAGES.has(id)),
+    );
     return buildFingerprintStore(projectRoot, paths, registry, headCommit, {
       structuralFingerprintLanguages,
     });

@@ -1148,6 +1148,25 @@ describe('prepare-incremental.mjs', { timeout: 30_000 }, () => {
     expect(graph.project.analyzedAt).not.toBe('2026-01-01T00:00:00.000Z');
   });
 
+  it('reanalyzes C/C++ content changes even when fingerprints look cosmetic', () => {
+    const { root, baseCommit } = setupRepository({
+      'src/main.cpp': 'int helper(int x) {\n  return x + 1;\n}\n\nint main() {\n  return helper(1);\n}\n',
+      'src/types.h': '#define LIMIT 10\nstruct Item { int id; };\n',
+    });
+    writeProjectFile(
+      root,
+      'src/main.cpp',
+      'int helper(int x) {\n  return x * 2;\n}\n\nint main() {\n  return helper(1);\n}\n',
+    );
+    writeProjectFile(root, 'src/types.h', '#define LIMIT 20\nstruct Item { int id; };\n');
+    commit(root, 'C/C++ content changes');
+
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).not.toBe('SKIP');
+    expect(plan.filesToReanalyze).toEqual(expect.arrayContaining(['src/main.cpp', 'src/types.h']));
+    expect(plan.cosmeticFiles).toEqual([]);
+  });
+
   it('removes files newly covered by .understandignore without analyzing them', () => {
     const { root, baseCommit } = setupRepository({
       'src/a.ts': 'export const a = 1;\n',
